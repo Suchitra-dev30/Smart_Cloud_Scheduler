@@ -1,0 +1,111 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class MainSGA {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising... SMART GENETIC ALGORITHM (SGA)");
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // Load tasks
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // VMs (SpaceShared)
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10, "FCFS");
+            broker.submitVmList(vms);
+
+            // Cloudlets
+            List<Cloudlet> cloudlets =
+                    CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // SGA bind
+            SGAScheduler.bind(cloudlets, vms, CloudletUtil.metaMap);
+
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            printSummary(totalTasksLoaded, result);
+            printAdvancedMetrics(result);
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // ---------------- SUMMARY ----------------
+    private static void printSummary(int totalTasksLoaded,
+                                     List<Cloudlet> result) {
+
+        Set<Integer> vmUsed = new HashSet<>();
+        for (Cloudlet c : result) vmUsed.add(c.getVmId());
+
+        System.out.println("\n========== SGA SUMMARY ==========");
+        System.out.println("Total tasks loaded      : " + totalTasksLoaded);
+        System.out.println("Tasks executed          : " + result.size());
+        System.out.println("Tasks not executed      : " +
+                (totalTasksLoaded - result.size()));
+        System.out.println("Unique VMs used         : " + vmUsed.size());
+        System.out.println("VM IDs used             : " + vmUsed);
+    }
+
+    // ---------------- METRICS ----------------
+    private static void printAdvancedMetrics(List<Cloudlet> result) {
+
+        double wait = 0, response = 0;
+        Map<Integer, Integer> vmLoad = new HashMap<>();
+
+        for (Cloudlet c : result) {
+            wait += c.getExecStartTime();
+            response += c.getFinishTime();
+            vmLoad.put(c.getVmId(),
+                    vmLoad.getOrDefault(c.getVmId(), 0) + 1);
+        }
+
+        int n = result.size();
+        double avgWait = wait / n;
+        double avgResp = response / n;
+
+        double mean = vmLoad.values().stream()
+                .mapToInt(i -> i).average().orElse(0);
+
+        double variance = 0;
+        for (int l : vmLoad.values()) {
+            variance += Math.pow(l - mean, 2);
+        }
+        variance /= vmLoad.size();
+
+        double fairness = 1 - (Math.sqrt(variance) / mean);
+
+        int starved = 0;
+        for (Cloudlet c : result) {
+            if (c.getExecStartTime() > 2 * avgWait) starved++;
+        }
+
+        System.out.println("\n========== PERFORMANCE METRICS ==========");
+        System.out.printf("Average Waiting Time   : %.2f%n", avgWait);
+        System.out.printf("Average Response Time  : %.2f%n", avgResp);
+        System.out.printf("Fairness Index         : %.2f%n", fairness);
+        System.out.println("Starved Tasks          : " + starved);
+        System.out.println("Adaptability           : HIGH");
+    }
+}

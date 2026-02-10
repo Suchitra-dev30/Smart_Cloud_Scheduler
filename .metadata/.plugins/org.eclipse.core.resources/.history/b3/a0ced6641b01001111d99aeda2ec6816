@@ -1,0 +1,28 @@
+package com.cloudsim.fcfs.sim;
+
+import org.cloudbus.cloudsim.*;
+import java.util.*;
+
+public class VmUtil {
+
+    public static List<Vm> createVMs(int brokerId, int count) {
+
+        List<Vm> vms = new ArrayList<>();
+
+        for (int i = 0; i < count; i++) {
+            Vm vm = new Vm(
+                    i,
+                    brokerId,
+                    500 + (i * 200),
+                    4,
+                    512,
+                    1000,
+                    10000,
+                    "Xen",
+                    new CloudletSchedulerSpaceShared()
+            );
+            vms.add(vm);
+        }
+        return vms;
+    }
+}

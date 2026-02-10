@@ -1,0 +1,175 @@
+package com.cloudsim.fcfs.sim;
+
+import com.cloudsim.fcfs.model.TaskMeta;
+import org.cloudbus.cloudsim.Cloudlet;
+import org.cloudbus.cloudsim.Vm;
+
+import java.util.*;
+
+/**
+ * SMART GA (SGA)
+ * - adaptive mutation & crossover
+ * - reduces starvation and improves fairness
+ */
+public class SGAScheduler {
+
+    private static final int POP_SIZE = 30;
+    private static final int GENERATIONS = 50;
+
+    private static double mutationRate = 0.05;
+    private static double crossoverRate = 0.8;
+
+    private static final double MAX_MUTATION = 0.3;
+    private static final double MIN_MUTATION = 0.01;
+
+    private static final Random RAND = new Random();
+
+    public static void bind(List<Cloudlet> cloudlets,
+                            List<Vm> vms,
+                            Map<Integer, TaskMeta> metaMap) {
+
+        int taskCount = cloudlets.size();
+        int vmCount = vms.size();
+
+        // Initial population
+        List<int[]> population = new ArrayList<>();
+        for (int i = 0; i < POP_SIZE; i++) {
+            population.add(randomChromosome(taskCount, vmCount));
+        }
+
+        int[] best = null;
+        double bestFitness = Double.MAX_VALUE;
+
+        // -------- SGA LOOP --------
+        for (int gen = 0; gen < GENERATIONS; gen++) {
+
+            population.sort(Comparator.comparingDouble(
+                    c -> fitness(c, cloudlets, vms, metaMap)
+            ));
+
+            double currentBest = fitness(population.get(0), cloudlets, vms, metaMap);
+
+            // -------- SMART ADAPTATION --------
+            if (currentBest >= bestFitness) {
+                // stagnation → explore more
+                mutationRate = Math.min(MAX_MUTATION, mutationRate + 0.02);
+                crossoverRate = Math.min(0.95, crossoverRate + 0.05);
+            } else {
+                // improvement → exploit
+                mutationRate = Math.max(MIN_MUTATION, mutationRate - 0.01);
+                crossoverRate = Math.max(0.6, crossoverRate - 0.02);
+                bestFitness = currentBest;
+                best = population.get(0).clone();
+            }
+
+            // Selection (elitism: top 50%)
+            List<int[]> newPopulation =
+                    new ArrayList<>(population.subList(0, POP_SIZE / 2));
+
+            // Crossover
+            while (newPopulation.size() < POP_SIZE) {
+                int[] p1 = newPopulation.get(RAND.nextInt(newPopulation.size()));
+                int[] p2 = newPopulation.get(RAND.nextInt(newPopulation.size()));
+                int[] child = p1.clone();
+
+                if (RAND.nextDouble() < crossoverRate) {
+                    crossoverOnePoint(child, p2);
+                }
+
+                mutate(child, vmCount);
+                newPopulation.add(child);
+            }
+
+            population = newPopulation;
+        }
+
+        if (best == null) best = population.get(0);
+
+        // Apply best mapping
+        for (int i = 0; i < cloudlets.size(); i++) {
+            cloudlets.get(i).setVmId(vms.get(best[i]).getId());
+        }
+    }
+
+    // ---------------- Helpers ----------------
+
+    private static int[] randomChromosome(int taskCount, int vmCount) {
+        int[] c = new int[taskCount];
+        for (int i = 0; i < taskCount; i++) c[i] = RAND.nextInt(vmCount);
+        return c;
+    }
+
+    private static void crossoverOnePoint(int[] a, int[] b) {
+        int point = 1 + RAND.nextInt(a.length - 1);
+        for (int i = point; i < a.length; i++) {
+            a[i] = b[i];
+        }
+    }
+
+    private static void mutate(int[] chromo, int vmCount) {
+        if (RAND.nextDouble() < mutationRate) {
+            int idx = RAND.nextInt(chromo.length);
+            chromo[idx] = RAND.nextInt(vmCount);
+        }
+    }
+
+    /**
+     * Fitness = Makespan + Deadline Penalty + Load Imbalance Penalty
+     */
+    private static double fitness(int[] chromo,
+            List<Cloudlet> cloudlets,
+            List<Vm> vms,
+            Map<Integer, TaskMeta> metaMap) {
+
+// weights (tunable)
+final double alpha = 0.4; // waiting time weight
+final double beta  = 0.7; // load imbalance weight
+
+double[] vmFinish = new double[vms.size()];
+int[] vmLoad = new int[vms.size()];
+
+double deadlinePenalty = 0.0;
+
+double totalWaiting = 0.0;
+
+for (int i = 0; i < chromo.length; i++) {
+Cloudlet cl = cloudlets.get(i);
+int vmIndex = chromo[i];
+Vm vm = vms.get(vmIndex);
+
+// estimated execution time
+double exec = cl.getCloudletLength() / (double) vm.getMips();
+
+// waiting time for this task (start time on that VM timeline)
+double start = vmFinish[vmIndex];
+double finish = start + exec;
+
+totalWaiting += start;
+
+vmFinish[vmIndex] = finish;
+vmLoad[vmIndex]++;
+
+TaskMeta meta = metaMap.get(cl.getCloudletId());
+if (meta != null && finish > meta.deadline) {
+deadlinePenalty += (finish - meta.deadline) * 10;
+}
+}
+
+double makespan = 0;
+for (double t : vmFinish) makespan = Math.max(makespan, t);
+
+// avg waiting time (estimated)
+double avgWaiting = totalWaiting / chromo.length;
+
+// load imbalance penalty (variance)
+double mean = 0;
+for (int l : vmLoad) mean += l;
+mean /= vmLoad.length;
+
+double imbalance = 0;
+for (int l : vmLoad) imbalance += Math.pow(l - mean, 2);
+
+return makespan + deadlinePenalty + (beta * imbalance) + (alpha * avgWaiting);
+}
+
+    }

@@ -1,0 +1,277 @@
+package com.cloudsim.fcfs.sim;
+
+import com.cloudsim.fcfs.model.TaskMeta;
+import org.cloudbus.cloudsim.Cloudlet;
+import org.cloudbus.cloudsim.Vm;
+
+import java.util.*;
+
+/**
+ * APO (Metaheuristic) - Reliability-aware + QoS-aware scheduler
+ * Optimizes: Makespan + AvgWaiting + Cost + LoadBalance + Deadline + ReliabilityRisk
+ *
+ * This is designed to beat:
+ * FCFS: high waiting & makespan
+ * RR: very low waiting but huge cost and unstable utilization
+ * Basic GA: good makespan but higher waiting and no cost/balance control
+ */
+public class APOSchedulerReliability {
+
+    private static final int POP_SIZE = 35;
+    private static final int ITERS = 120;
+
+    private static final Random RAND = new Random(123);
+
+    // weights (tune if needed)
+    private static final double W_MAKESPAN = 1.0;
+    private static final double W_WAIT     = 2.0;
+    private static final double W_COST     = 0.20;
+    private static final double W_BALANCE  = 0.70;
+    private static final double W_DEADLINE = 10.0;
+    private static final double W_RISK     = 2.0;
+
+    // Reliability score per VM id (0..1)
+    // Replace this with real data if you have (failure history / uptime etc.)
+    private static final Map<Integer, Double> reliabilityScore = new HashMap<>();
+
+    public static void bind(List<Cloudlet> cloudlets,
+                            List<Vm> vms,
+                            Map<Integer, TaskMeta> metaMap) {
+
+        initReliabilityScores(vms);
+
+        int taskCount = cloudlets.size();
+        int vmCount = vms.size();
+
+        List<int[]> population = new ArrayList<>();
+
+        // initial population: random + small greedy improve
+        for (int i = 0; i < POP_SIZE; i++) {
+            int[] m = randomMapping(taskCount, vmCount);
+            localImprove(m, cloudlets, vms, metaMap, 25);
+            population.add(m);
+        }
+
+        int[] globalBest = null;
+        double globalBestFit = Double.MAX_VALUE;
+
+        // main loop
+        for (int it = 0; it < ITERS; it++) {
+
+            // evaluate & update global best
+            for (int[] sol : population) {
+                double fit = fitness(sol, cloudlets, vms, metaMap);
+                if (fit < globalBestFit) {
+                    globalBestFit = fit;
+                    globalBest = sol.clone();
+                }
+            }
+
+            // produce new population (APO style = guided move + exploration + local exploit)
+            List<int[]> newPop = new ArrayList<>();
+            newPop.add(globalBest.clone()); // elitism
+
+            while (newPop.size() < POP_SIZE) {
+
+                int[] parent = tournament(population, cloudlets, vms, metaMap, 3);
+                int[] child = parent.clone();
+
+                // guided move towards best (exploitation)
+                guidedMove(child, globalBest, vmCount, 0.35);
+
+                // exploration (adaptive mutation)
+                mutate(child, vmCount, adaptiveMutation(it, ITERS));
+
+                // local improvement
+                localImprove(child, cloudlets, vms, metaMap, 12);
+
+                newPop.add(child);
+            }
+
+            population = newPop;
+        }
+
+        if (globalBest == null) globalBest = population.get(0);
+
+        // apply mapping
+        for (int i = 0; i < cloudlets.size(); i++) {
+            int vmIndex = globalBest[i];
+            cloudlets.get(i).setVmId(vms.get(vmIndex).getId());
+        }
+
+        // System.out.println("APO Best Fitness: " + globalBestFit);
+    }
+
+    // ----------------------- Fitness -----------------------
+
+    private static double fitness(int[] map,
+                                  List<Cloudlet> cloudlets,
+                                  List<Vm> vms,
+                                  Map<Integer, TaskMeta> metaMap) {
+
+        int vmCount = vms.size();
+
+        double[] vmFinish = new double[vmCount];
+        double[] vmWork   = new double[vmCount];
+
+        double totalWait = 0.0;
+        double totalCost = 0.0;
+        double deadlinePenalty = 0.0;
+        double riskPenalty = 0.0;
+
+        for (int i = 0; i < map.length; i++) {
+
+            Cloudlet cl = cloudlets.get(i);
+            int vmIndex = map[i];
+            if (vmIndex < 0) vmIndex = 0;
+            if (vmIndex >= vmCount) vmIndex %= vmCount;
+
+            Vm vm = vms.get(vmIndex);
+
+            // estimated execution time
+            double exec = cl.getCloudletLength() / (double) vm.getMips();
+
+            // waiting time = current VM queue time
+            double start = vmFinish[vmIndex];
+            double finish = start + exec;
+
+            totalWait += start;
+            vmFinish[vmIndex] = finish;
+            vmWork[vmIndex] += exec;
+
+            // cost estimate:
+            // If you have your own cost model, replace costPerSec.
+            // This keeps APO from becoming RR-like expensive.
+            double costPerSec = 1.0;
+            totalCost += exec * costPerSec;
+
+            // deadline penalty (your GA already has this)
+            TaskMeta meta = metaMap.get(cl.getCloudletId());
+            if (meta != null) {
+                if (finish > meta.deadline) {
+                    deadlinePenalty += (finish - meta.deadline);
+                }
+            }
+
+            // reliability risk penalty:
+            // risky VM (low reliability) is penalized, weighted by exec time
+            double r = reliabilityScore.getOrDefault(vm.getId(), 0.85);
+            riskPenalty += (1.0 - r) * exec;
+        }
+
+        // makespan
+        double makespan = 0.0;
+        for (double t : vmFinish) makespan = Math.max(makespan, t);
+
+        double avgWait = totalWait / map.length;
+
+        // load balance penalty (std dev of vmWork)
+        double mean = 0.0;
+        for (double w : vmWork) mean += w;
+        mean /= vmCount;
+
+        double var = 0.0;
+        for (double w : vmWork) var += (w - mean) * (w - mean);
+        var /= vmCount;
+
+        double imbalance = Math.sqrt(var);
+
+        // final objective (lower = better)
+        return (W_MAKESPAN * makespan)
+             + (W_WAIT * avgWait)
+             + (W_COST * totalCost)
+             + (W_BALANCE * imbalance)
+             + (W_DEADLINE * deadlinePenalty)
+             + (W_RISK * riskPenalty);
+    }
+
+    // ----------------------- Operators -----------------------
+
+    private static int[] randomMapping(int taskCount, int vmCount) {
+        int[] m = new int[taskCount];
+        for (int i = 0; i < taskCount; i++) m[i] = RAND.nextInt(vmCount);
+        return m;
+    }
+
+    private static int[] tournament(List<int[]> pop,
+                                    List<Cloudlet> cloudlets,
+                                    List<Vm> vms,
+                                    Map<Integer, TaskMeta> metaMap,
+                                    int k) {
+
+        int[] best = null;
+        double bestFit = Double.MAX_VALUE;
+
+        for (int i = 0; i < k; i++) {
+            int[] cand = pop.get(RAND.nextInt(pop.size()));
+            double fit = fitness(cand, cloudlets, vms, metaMap);
+            if (fit < bestFit) {
+                bestFit = fit;
+                best = cand;
+            }
+        }
+        return best.clone();
+    }
+
+    private static void guidedMove(int[] child, int[] best, int vmCount, double prob) {
+        for (int i = 0; i < child.length; i++) {
+            if (RAND.nextDouble() < prob) {
+                child[i] = best[i];
+            }
+        }
+    }
+
+    private static void mutate(int[] sol, int vmCount, double rate) {
+        for (int i = 0; i < sol.length; i++) {
+            if (RAND.nextDouble() < rate) {
+                sol[i] = RAND.nextInt(vmCount);
+            }
+        }
+    }
+
+    private static double adaptiveMutation(int it, int maxIt) {
+        double start = 0.25;
+        double end = 0.06;
+        return start - (start - end) * (it / (double) maxIt);
+    }
+
+    // ----------------------- Local improvement -----------------------
+
+    private static void localImprove(int[] sol,
+                                     List<Cloudlet> cloudlets,
+                                     List<Vm> vms,
+                                     Map<Integer, TaskMeta> metaMap,
+                                     int tries) {
+
+        double best = fitness(sol, cloudlets, vms, metaMap);
+
+        for (int t = 0; t < tries; t++) {
+            int i = RAND.nextInt(sol.length);
+            int oldVm = sol[i];
+            int newVm = RAND.nextInt(vms.size());
+            if (newVm == oldVm) continue;
+
+            sol[i] = newVm;
+            double f = fitness(sol, cloudlets, vms, metaMap);
+
+            if (f < best) {
+                best = f;
+            } else {
+                sol[i] = oldVm; // revert
+            }
+        }
+    }
+
+    // ----------------------- Reliability init -----------------------
+
+    private static void initReliabilityScores(List<Vm> vms) {
+        reliabilityScore.clear();
+
+        // Example: assign stable reliability 0.80 - 0.99
+        // (you can base it on VM RAM/MIPS or a file/db later)
+        for (Vm vm : vms) {
+            double r = 0.80 + (0.19 * RAND.nextDouble());
+            reliabilityScore.put(vm.getId(), r);
+        }
+    }
+}

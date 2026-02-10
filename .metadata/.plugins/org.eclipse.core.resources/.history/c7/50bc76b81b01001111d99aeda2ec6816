@@ -1,0 +1,10 @@
+package com.cloudsim.fcfs;
+
+public class MainRR {
+
+	public static void main(String[] args) {
+		// TODO Auto-generated method stub
+
+	}
+
+}

@@ -1,0 +1,93 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class Main {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising...");
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // 1) Load tasks from DB
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // 2) Create VMs (4-core)
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10,"FCFS");
+            broker.submitVmList(vms);
+
+            // 3) Convert tasks -> Cloudlets
+            List<Cloudlet> cloudlets = CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // 4) FCFS binding
+            FCFSScheduler.bind(cloudlets, vms);
+
+            // 5) Submit and run
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            // 6) Results
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            // ---------- PRINT TABLE ----------
+            System.out.println("\nCloudlet Results:");
+            System.out.println("ID\tSTATUS\tVM\tSTART\tFINISH\tEXEC");
+
+            int successCount = 0;
+            int failedCount = 0;
+
+            Set<Integer> usedVmIds = new HashSet<>();
+
+            for (Cloudlet c : result) {
+                usedVmIds.add(c.getVmId());
+
+                if (c.getCloudletStatus() == Cloudlet.SUCCESS) {
+                    successCount++;
+                    System.out.println(
+                            c.getCloudletId() + "\tSUCCESS\t" +
+                            c.getVmId() + "\t" +
+                            String.format("%.2f", c.getExecStartTime()) + "\t" +
+                            String.format("%.2f", c.getFinishTime()) + "\t" +
+                            String.format("%.2f", c.getActualCPUTime())
+                    );
+                } else {
+                    failedCount++;
+                }
+            }
+
+            // If some tasks never reached "received list" due to issues, count them too:
+            int notReturned = totalTasksLoaded - result.size();
+
+            // ---------- PRINT SUMMARY ----------
+            System.out.println("\n========== SUMMARY ==========");
+            System.out.println("Total tasks loaded from MySQL   : " + totalTasksLoaded);
+            System.out.println("Total tasks returned by broker  : " + result.size());
+            System.out.println("Executed successfully (SUCCESS) : " + successCount);
+            System.out.println("Failed (non-SUCCESS)            : " + failedCount);
+            System.out.println("Not returned / not executed     : " + notReturned);
+            System.out.println("Unique VMs used                 : " + usedVmIds.size());
+            System.out.println("VM IDs used                     : " + usedVmIds);
+            System.out.println("Datacenters used                : 1 (Datacenter_0)");
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+}

@@ -1,0 +1,144 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class MainSGA {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising... SMART GENETIC ALGORITHM (SGA)");
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // Load tasks from MySQL
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // ✅ Use SpaceShared for GA/SGA experiments (fair & stable)
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10, "FCFS");
+            broker.submitVmList(vms);
+
+            // Create cloudlets
+            List<Cloudlet> cloudlets = CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // ✅ Bind using SGA mapping
+            SGAScheduler.bind(cloudlets, vms, CloudletUtil.metaMap);
+
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            printSummary("SGA (PROPOSED)", totalTasksLoaded, result);
+            printCoreMetrics(result, "SGA (PROPOSED)");
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // ---------------- SUMMARY ----------------
+    private static void printSummary(String algoName, int totalTasksLoaded, List<Cloudlet> result) {
+
+        int success = 0;
+        int failed = 0;
+        Set<Integer> vmUsed = new HashSet<>();
+
+        for (Cloudlet c : result) {
+            vmUsed.add(c.getVmId());
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) success++;
+            else failed++;
+        }
+
+        System.out.println("\n========== " + algoName + " SUMMARY ==========");
+        System.out.println("Total tasks loaded      : " + totalTasksLoaded);
+        System.out.println("Tasks returned by broker: " + result.size());
+        System.out.println("SUCCESS                 : " + success);
+        System.out.println("FAILED                  : " + failed);
+        System.out.println("Not returned/not executed: " + (totalTasksLoaded - result.size()));
+        System.out.println("Unique VMs used         : " + vmUsed.size());
+        System.out.println("VM IDs used             : " + vmUsed);
+        System.out.println("Datacenters used        : 1 (Datacenter_0)");
+    }
+
+    // ---------------- CORE METRICS ----------------
+    // Metrics: Avg Waiting Time, Makespan, Total CPU Cost, Avg VM Utilization
+    private static void printCoreMetrics(List<Cloudlet> result, String algoName) {
+
+        if (result == null || result.isEmpty()) {
+            System.out.println("\nNo cloudlets returned. Metrics cannot be computed.");
+            return;
+        }
+
+        int n = 0;
+
+        double totalWaiting = 0.0;
+        double makespan = 0.0;
+        double totalCpuCost = 0.0;
+
+        // ✅ Robust utilization for both SpaceShared and TimeShared:
+        // VM busy duration = maxFinish - minStart for each VM
+        Map<Integer, Double> vmMinStart = new HashMap<>();
+        Map<Integer, Double> vmMaxFinish = new HashMap<>();
+
+        for (Cloudlet c : result) {
+
+            if (c.getCloudletStatus() != Cloudlet.SUCCESS) continue;
+            n++;
+
+            double start = c.getExecStartTime();
+            double finish = c.getFinishTime();
+            double exec = c.getActualCPUTime();
+
+            totalWaiting += start;             // submit ~0
+            makespan = Math.max(makespan, finish);
+
+            int vmId = c.getVmId();
+
+            vmMinStart.put(vmId, Math.min(vmMinStart.getOrDefault(vmId, Double.MAX_VALUE), start));
+            vmMaxFinish.put(vmId, Math.max(vmMaxFinish.getOrDefault(vmId, 0.0), finish));
+
+            // CPU cost
+            totalCpuCost += exec * c.getCostPerSec();
+        }
+
+        if (n == 0) {
+            System.out.println("\nNo SUCCESS cloudlets found. Metrics cannot be computed.");
+            return;
+        }
+
+        double avgWaiting = totalWaiting / n;
+
+        // Avg VM utilization among used VMs
+        double utilSum = 0.0;
+        int usedVms = vmMaxFinish.size();
+
+        for (int vmId : vmMaxFinish.keySet()) {
+            double busy = vmMaxFinish.get(vmId) - vmMinStart.get(vmId);
+            double util = (makespan > 0) ? (busy / makespan) : 0.0; // 0..1
+            utilSum += util;
+        }
+
+        double avgVmUtil = (usedVms > 0) ? (utilSum / usedVms) : 0.0;
+
+        System.out.println("\n========== CORE METRICS (" + algoName + ") ==========");
+        System.out.printf("Average Waiting Time     : %.2f%n", avgWaiting);
+        System.out.printf("Makespan                 : %.2f%n", makespan);
+        System.out.printf("Total CPU Execution Cost : %.4f%n", totalCpuCost);
+        System.out.printf("Avg VM Utilization       : %.2f %% %n", avgVmUtil * 100);
+    }
+}

@@ -1,0 +1,103 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class MainRR {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising... ROUND ROBIN Scheduling");
+
+            // 1. Initialise CloudSim
+            CloudSim.init(1, Calendar.getInstance(), false);
+
+            // 2. Create Datacenter
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            // 3. Create Broker
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // 4. Load tasks from MySQL
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // 5. Create VMs with RR-friendly scheduler
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10, "RR");
+            broker.submitVmList(vms);
+
+            // 6. Convert tasks → cloudlets
+            List<Cloudlet> cloudlets =
+                    CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // 7. Apply Round Robin scheduling
+            RRScheduler.bind(cloudlets, vms);
+
+            // 8. Submit cloudlets
+            broker.submitCloudletList(cloudlets);
+
+            // 9. Start simulation
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            // 10. Fetch results
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            // 11. Print results
+            printRRSummary(totalTasksLoaded, result);
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // ---------------- RR SUMMARY PRINT ----------------
+    private static void printRRSummary(int totalTasksLoaded,
+                                       List<Cloudlet> result) {
+
+        int successCount = 0;
+        int failedCount = 0;
+        Set<Integer> usedVmIds = new HashSet<>();
+
+        System.out.println("\n========== ROUND ROBIN RESULTS ==========");
+        System.out.println("ID\tSTATUS\tVM\tSTART\tFINISH\tEXEC");
+
+        for (Cloudlet c : result) {
+            usedVmIds.add(c.getVmId());
+
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) {
+                successCount++;
+
+                System.out.println(
+                        c.getCloudletId() + "\tSUCCESS\t" +
+                        c.getVmId() + "\t" +
+                        String.format("%.2f", c.getExecStartTime()) + "\t" +
+                        String.format("%.2f", c.getFinishTime()) + "\t" +
+                        String.format("%.2f", c.getActualCPUTime())
+                );
+            } else {
+                failedCount++;
+            }
+        }
+
+        int notReturned = totalTasksLoaded - result.size();
+
+        System.out.println("\n========== RR SUMMARY ==========");
+        System.out.println("Total tasks loaded from MySQL   : " + totalTasksLoaded);
+        System.out.println("Total tasks returned by broker  : " + result.size());
+        System.out.println("Executed successfully (SUCCESS) : " + successCount);
+        System.out.println("Failed (non-SUCCESS)            : " + failedCount);
+        System.out.println("Not returned / not executed     : " + notReturned);
+        System.out.println("Unique VMs used                 : " + usedVmIds.size());
+        System.out.println("VM IDs used                     : " + usedVmIds);
+        System.out.println("Datacenters used                : 1 (Datacenter_0)");
+    }
+}

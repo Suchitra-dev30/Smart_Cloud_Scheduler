@@ -1,0 +1,241 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class MainFCFS {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising... FCFS Scheduling");
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // Load tasks
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // Create VMs for FCFS (SpaceShared)
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10, "FCFS");
+            broker.submitVmList(vms);
+
+            // Create cloudlets
+            List<Cloudlet> cloudlets = CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // FCFS bind
+            FCFSScheduler.bind(cloudlets, vms);
+
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            // Print results table (optional)
+            printResultsTable("FCFS", result);
+
+            // Print summary + metrics
+            printSummary("FCFS", totalTasksLoaded, result);
+            printAdvancedMetrics(result, "LOW"); // FCFS adaptability LOW
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // ------------------- RESULTS TABLE -------------------
+    private static void printResultsTable(String algo, List<Cloudlet> result) {
+        System.out.println("\n========= " + algo + " RESULTS =========");
+        System.out.println("ID\tSTATUS\tVM\tSTART\tFINISH\tEXEC");
+
+        for (Cloudlet c : result) {
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) {
+                System.out.println(
+                        c.getCloudletId() + "\tSUCCESS\t" +
+                        c.getVmId() + "\t" +
+                        String.format("%.2f", c.getExecStartTime()) + "\t" +
+                        String.format("%.2f", c.getFinishTime()) + "\t" +
+                        String.format("%.2f", c.getActualCPUTime())
+                );
+            }
+        }
+    }
+
+    // ------------------- SUMMARY -------------------
+    private static void printSummary(String algo, int totalTasksLoaded, List<Cloudlet> result) {
+
+        int successCount = 0;
+        int failedCount = 0;
+        Set<Integer> usedVmIds = new HashSet<>();
+
+        for (Cloudlet c : result) {
+            usedVmIds.add(c.getVmId());
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) successCount++;
+            else failedCount++;
+        }
+
+        int notReturned = totalTasksLoaded - result.size();
+
+        System.out.println("\n========== " + algo + " SUMMARY ==========");
+        System.out.println("Total tasks loaded from MySQL   : " + totalTasksLoaded);
+        System.out.println("Total tasks returned by broker  : " + result.size());
+        System.out.println("Executed successfully (SUCCESS) : " + successCount);
+        System.out.println("Failed (non-SUCCESS)            : " + failedCount);
+        System.out.println("Not returned / not executed     : " + notReturned);
+        System.out.println("Unique VMs used                 : " + usedVmIds.size());
+        System.out.println("VM IDs used                     : " + usedVmIds);
+        System.out.println("Datacenters used                : 1 (Datacenter_0)");
+    }
+
+ // ------------------- ADVANCED METRICS (IEEE-friendly) -------------------
+    private static void printAdvancedMetrics(List<Cloudlet> result, String adaptability) {
+
+        if (result == null || result.isEmpty()) {
+            System.out.println("\nNo cloudlets returned. Metrics cannot be computed.");
+            return;
+        }
+
+        // ---- Basic timing metrics ----
+        int n = result.size();
+        double totalWaiting = 0.0;
+        double totalTurnaround = 0.0; // finish - submit (submit ~0)
+        double makespan = 0.0;        // max finish time
+
+        // Waiting times list for percentiles
+        List<Double> waitingTimes = new ArrayList<>(n);
+
+        // ---- VM busy time (for utilization) ----
+        Map<Integer, Double> vmBusyTime = new HashMap<>();
+        Map<Integer, Integer> vmTaskCount = new HashMap<>();
+
+        // ---- Cost ----
+        // CloudSim Cloudlet has getCostPerSec() after execution (it is set by the Datacenter)
+        // Total CPU cost can be approximated as: actualCPUTime * costPerSec
+        double totalCpuCost = 0.0;
+
+        for (Cloudlet c : result) {
+
+            if (c.getCloudletStatus() != Cloudlet.SUCCESS) continue;
+
+            double wait = c.getExecStartTime(); // submission assumed ~0
+            double finish = c.getFinishTime();
+            double exec = c.getActualCPUTime();
+
+            totalWaiting += wait;
+            totalTurnaround += finish;
+            makespan = Math.max(makespan, finish);
+
+            waitingTimes.add(wait);
+
+            int vmId = c.getVmId();
+            vmBusyTime.put(vmId, vmBusyTime.getOrDefault(vmId, 0.0) + exec);
+            vmTaskCount.put(vmId, vmTaskCount.getOrDefault(vmId, 0) + 1);
+
+            // Cost (CPU time * cost per sec)
+            double costPerSec = c.getCostPerSec(); // provided by Datacenter
+            totalCpuCost += exec * costPerSec;
+        }
+
+        // Averages
+        double avgWaiting = totalWaiting / n;
+        double avgTurnaround = totalTurnaround / n;
+
+        // Throughput (tasks per time unit)
+        double throughput = (makespan > 0) ? (n / makespan) : 0;
+
+        // ---- Percentiles + Max waiting (better “starvation” indicator) ----
+        Collections.sort(waitingTimes);
+        double p95Waiting = percentile(waitingTimes, 95);
+        double maxWaiting = waitingTimes.get(waitingTimes.size() - 1);
+
+        // ---- Utilization ----
+        // Overall VM utilization = sum(vmBusyTime) / (numVMsUsed * makespan)
+        int usedVms = vmBusyTime.size();
+        double totalBusy = 0.0;
+        for (double t : vmBusyTime.values()) totalBusy += t;
+
+        double avgVmUtil = (usedVms > 0 && makespan > 0) ? (totalBusy / (usedVms * makespan)) : 0.0;
+
+        // ---- Load imbalance (Coefficient of Variation) ----
+        // Use VM task counts as load measure (simple and defensible)
+        double meanLoad = 0.0;
+        for (int cnt : vmTaskCount.values()) meanLoad += cnt;
+        meanLoad = (vmTaskCount.size() > 0) ? (meanLoad / vmTaskCount.size()) : 0.0;
+
+        double variance = 0.0;
+        for (int cnt : vmTaskCount.values()) variance += Math.pow(cnt - meanLoad, 2);
+        variance = (vmTaskCount.size() > 0) ? (variance / vmTaskCount.size()) : 0.0;
+
+        double stdDev = Math.sqrt(variance);
+        double cv = (meanLoad > 0) ? (stdDev / meanLoad) : 0.0;  // lower is better
+
+        // Keep your fairness index too (optional)
+        double fairness = (meanLoad == 0) ? 0 : (1 - (stdDev / meanLoad));
+
+        // ---- “Starved tasks” (improved definition) ----
+        // Instead of 2*avg (unstable), use waiting > P95 as "severely delayed"
+        int severelyDelayed = 0;
+        for (double w : waitingTimes) {
+            if (w > p95Waiting) severelyDelayed++;
+        }
+
+        // ---- Print ----
+        System.out.println("\n========== PERFORMANCE METRICS (IMPROVED) ==========");
+        System.out.printf("Average Waiting Time        : %.2f%n", avgWaiting);
+        System.out.printf("Average Turnaround Time     : %.2f%n", avgTurnaround); // (response time)
+        System.out.printf("Makespan                    : %.2f%n", makespan);
+        System.out.printf("Throughput (tasks/unit time): %.4f%n", throughput);
+
+        System.out.printf("VM Utilization (avg)        : %.2f %% %n", avgVmUtil * 100);
+        System.out.printf("Load Imbalance (CV)         : %.2f (lower is better)%n", cv);
+
+        System.out.printf("Fairness Index (old)        : %.2f%n", fairness);
+        System.out.printf("P95 Waiting Time            : %.2f%n", p95Waiting);
+        System.out.printf("Max Waiting Time            : %.2f%n", maxWaiting);
+        System.out.println("Severely Delayed Tasks (>P95): " + severelyDelayed);
+
+        System.out.printf("Total CPU Execution Cost    : %.4f%n", totalCpuCost);
+        System.out.printf("Avg Cost per Task           : %.4f%n", totalCpuCost / n);
+
+        System.out.println("Adaptability                : " + adaptability);
+
+        // Optional: per-VM utilization print (nice for report)
+        System.out.println("\n--- Per-VM Utilization ---");
+        List<Integer> vmIds = new ArrayList<>(vmBusyTime.keySet());
+        Collections.sort(vmIds);
+        for (int vmId : vmIds) {
+            double util = (makespan > 0) ? (vmBusyTime.get(vmId) / makespan) : 0.0;
+            System.out.printf("VM %d Utilization: %.2f %% (tasks=%d)%n",
+                    vmId, util * 100, vmTaskCount.getOrDefault(vmId, 0));
+        }
+    }
+
+    // Utility: percentile for sorted list
+    private static double percentile(List<Double> sorted, int p) {
+        if (sorted == null || sorted.isEmpty()) return 0.0;
+        if (p <= 0) return sorted.get(0);
+        if (p >= 100) return sorted.get(sorted.size() - 1);
+
+        double rank = (p / 100.0) * (sorted.size() - 1);
+        int low = (int) Math.floor(rank);
+        int high = (int) Math.ceil(rank);
+
+        if (low == high) return sorted.get(low);
+
+        double w = rank - low;
+        return sorted.get(low) * (1 - w) + sorted.get(high) * w;
+    }
+
+}

@@ -1,0 +1,56 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class MainRR {
+
+    public static void main(String[] args) {
+        run("RR");
+    }
+
+    static void run(String algoName) {
+        try {
+            System.out.println("Initialising... " + algoName);
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // Load tasks
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // Create VMs
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10,"RR");
+            broker.submitVmList(vms);
+
+            // Create cloudlets
+            List<Cloudlet> cloudlets = CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // RR bind
+            RRScheduler.bind(cloudlets, vms);
+
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            // same summary function as FCFS
+            MainFCFS.printSummary(algoName, totalTasksLoaded, result);
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+}

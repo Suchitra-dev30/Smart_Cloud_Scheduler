@@ -1,0 +1,14 @@
+# Eclipse workspace
+.metadata/
+.recommenders/
+
+# Logs
+*.log
+
+# Build folders
+bin/
+target/
+
+# OS files
+.DS_Store
+Thumbs.db

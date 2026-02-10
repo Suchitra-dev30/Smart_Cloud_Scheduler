@@ -1,0 +1,162 @@
+package com.cloudsim.fcfs;
+
+import com.cloudsim.fcfs.db.TaskDao;
+import com.cloudsim.fcfs.model.TaskRecord;
+import com.cloudsim.fcfs.sim.*;
+
+import org.cloudbus.cloudsim.*;
+import org.cloudbus.cloudsim.core.CloudSim;
+
+import java.util.*;
+
+public class Main {
+
+    public static void main(String[] args) {
+
+        try {
+            System.out.println("Initialising... FCFS Scheduling");
+
+            CloudSim.init(1, Calendar.getInstance(), false);
+            DatacenterUtil.createDatacenter("Datacenter_0");
+
+            DatacenterBroker broker = new DatacenterBroker("Broker");
+            int brokerId = broker.getId();
+
+            // Load tasks
+            List<TaskRecord> tasks = new TaskDao().fetchTasks();
+            int totalTasksLoaded = tasks.size();
+
+            // Create VMs for FCFS (SpaceShared)
+            List<Vm> vms = VmUtil.createVMs(brokerId, 10, "FCFS");
+            broker.submitVmList(vms);
+
+            // Create cloudlets
+            List<Cloudlet> cloudlets = CloudletUtil.createCloudlets(brokerId, tasks);
+
+            // FCFS bind
+            FCFSScheduler.bind(cloudlets, vms);
+
+            broker.submitCloudletList(cloudlets);
+
+            CloudSim.startSimulation();
+            CloudSim.stopSimulation();
+
+            List<Cloudlet> result = broker.getCloudletReceivedList();
+
+            // Print results table (optional)
+            printResultsTable("FCFS", result);
+
+            // Print summary + metrics
+            printSummary("FCFS", totalTasksLoaded, result);
+            printAdvancedMetrics(result, "LOW"); // FCFS adaptability LOW
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // ------------------- RESULTS TABLE -------------------
+    private static void printResultsTable(String algo, List<Cloudlet> result) {
+        System.out.println("\n========= " + algo + " RESULTS =========");
+        System.out.println("ID\tSTATUS\tVM\tSTART\tFINISH\tEXEC");
+
+        for (Cloudlet c : result) {
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) {
+                System.out.println(
+                        c.getCloudletId() + "\tSUCCESS\t" +
+                        c.getVmId() + "\t" +
+                        String.format("%.2f", c.getExecStartTime()) + "\t" +
+                        String.format("%.2f", c.getFinishTime()) + "\t" +
+                        String.format("%.2f", c.getActualCPUTime())
+                );
+            }
+        }
+    }
+
+    // ------------------- SUMMARY -------------------
+    private static void printSummary(String algo, int totalTasksLoaded, List<Cloudlet> result) {
+
+        int successCount = 0;
+        int failedCount = 0;
+        Set<Integer> usedVmIds = new HashSet<>();
+
+        for (Cloudlet c : result) {
+            usedVmIds.add(c.getVmId());
+            if (c.getCloudletStatus() == Cloudlet.SUCCESS) successCount++;
+            else failedCount++;
+        }
+
+        int notReturned = totalTasksLoaded - result.size();
+
+        System.out.println("\n========== " + algo + " SUMMARY ==========");
+        System.out.println("Total tasks loaded from MySQL   : " + totalTasksLoaded);
+        System.out.println("Total tasks returned by broker  : " + result.size());
+        System.out.println("Executed successfully (SUCCESS) : " + successCount);
+        System.out.println("Failed (non-SUCCESS)            : " + failedCount);
+        System.out.println("Not returned / not executed     : " + notReturned);
+        System.out.println("Unique VMs used                 : " + usedVmIds.size());
+        System.out.println("VM IDs used                     : " + usedVmIds);
+        System.out.println("Datacenters used                : 1 (Datacenter_0)");
+    }
+
+    // ------------------- ADVANCED METRICS -------------------
+    private static void printAdvancedMetrics(List<Cloudlet> result, String adaptability) {
+
+        double totalWaitingTime = 0;
+        double totalResponseTime = 0;
+
+        Map<Integer, Integer> vmTaskCount = new HashMap<>();
+
+        for (Cloudlet c : result) {
+
+            // In this simulation, submission time is ~0
+            double waitingTime = c.getExecStartTime();
+            double responseTime = c.getFinishTime();
+
+            totalWaitingTime += waitingTime;
+            totalResponseTime += responseTime;
+
+            vmTaskCount.put(
+                    c.getVmId(),
+                    vmTaskCount.getOrDefault(c.getVmId(), 0) + 1
+            );
+        }
+
+        int n = result.size();
+        double avgWaitingTime = totalWaitingTime / n;
+        double avgResponseTime = totalResponseTime / n;
+
+        // Fairness calculation
+        double meanLoad = 0;
+        for (int count : vmTaskCount.values()) meanLoad += count;
+        meanLoad /= vmTaskCount.size();
+
+        double variance = 0;
+        for (int count : vmTaskCount.values()) {
+            variance += Math.pow(count - meanLoad, 2);
+        }
+        variance /= vmTaskCount.size();
+
+        double stdDev = Math.sqrt(variance);
+
+        // Avoid divide-by-zero
+        double fairness = (meanLoad == 0) ? 0 : (1 - (stdDev / meanLoad));
+
+        // Starvation: waiting time > 2 * avg waiting time
+        double starvationThreshold = avgWaitingTime * 2;
+        int starvedTasks = 0;
+
+        for (Cloudlet c : result) {
+            if (c.getExecStartTime() > starvationThreshold) {
+                starvedTasks++;
+            }
+        }
+
+        System.out.println("\n========== PERFORMANCE METRICS ==========");
+        System.out.printf("Average Waiting Time   : %.2f%n", avgWaitingTime);
+        System.out.printf("Average Response Time  : %.2f%n", avgResponseTime);
+        System.out.printf("Fairness Index         : %.2f%n", fairness);
+        System.out.println("Starved Tasks          : " + starvedTasks);
+        System.out.println("Adaptability           : " + adaptability);
+    }
+}
